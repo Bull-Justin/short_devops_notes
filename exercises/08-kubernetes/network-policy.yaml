@@ -1,0 +1,133 @@
+# Exercise: NetworkPolicy — block all ingress except from a specific namespace
+#
+# Scenario:
+#   - Namespace "frontend" contains web pods (label: app=web)
+#   - Namespace "backend" contains API pods (label: app=api)
+#   - Goal: API pods only accept ingress from the frontend namespace
+#           and from kube-system (for health checks / metrics scraping)
+#
+# Apply: kubectl apply -f network-policy.yaml
+# Test:  See test commands at the bottom
+
+---
+# ── Namespaces ────────────────────────────────────────────────────────────────
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: frontend
+  labels:
+    name: frontend        # label used in NetworkPolicy namespaceSelector
+
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: backend
+  labels:
+    name: backend
+
+---
+# ── Default deny-all in the backend namespace ─────────────────────────────────
+# This is the most important policy: without it, all ingress is allowed.
+# Apply this first, then selectively open what's needed.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-all
+  namespace: backend
+spec:
+  podSelector: {}     # applies to ALL pods in the namespace
+  policyTypes:
+    - Ingress
+    - Egress
+  # No ingress or egress rules = deny everything
+
+---
+# ── Allow ingress to API pods from the frontend namespace only ────────────────
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-ingress-from-frontend
+  namespace: backend
+spec:
+  podSelector:
+    matchLabels:
+      app: api          # applies only to pods with label app=api
+
+  policyTypes:
+    - Ingress
+
+  ingress:
+    # Allow from any pod in the "frontend" namespace
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              name: frontend
+      ports:
+        - protocol: TCP
+          port: 8080
+
+    # Allow from kube-system (Prometheus scraping, kubelet health checks)
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - protocol: TCP
+          port: 8080
+
+---
+# ── Allow egress from API pods to DNS and to a database namespace ─────────────
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-egress-api
+  namespace: backend
+spec:
+  podSelector:
+    matchLabels:
+      app: api
+
+  policyTypes:
+    - Egress
+
+  egress:
+    # DNS resolution (CoreDNS in kube-system)
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+
+    # Allow egress to the database namespace
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              name: database
+      ports:
+        - protocol: TCP
+          port: 5432   # PostgreSQL
+
+---
+# ── Testing the policy ────────────────────────────────────────────────────────
+#
+# 1. Deploy a test API pod in "backend":
+#    kubectl run api-server -n backend --image=python:3.12-alpine --labels=app=api \
+#      -- python3 -m http.server 8080
+#
+# 2. Test from ALLOWED namespace (frontend):
+#    kubectl run curl-test -n frontend --image=curlimages/curl --restart=Never -it --rm \
+#      -- curl -s http://api-server.backend.svc.cluster.local:8080
+#    # Expected: HTTP 200 / response from python server
+#
+# 3. Test from DENIED namespace (default):
+#    kubectl run curl-test -n default --image=curlimages/curl --restart=Never -it --rm \
+#      -- curl --max-time 5 http://api-server.backend.svc.cluster.local:8080
+#    # Expected: curl: (28) Connection timed out — traffic dropped by policy
+#
+# Note: NetworkPolicy is enforced by the CNI plugin (Calico, Cilium, Azure CNI).
+# Kubenet does NOT support NetworkPolicy — you must use Azure CNI in AKS.

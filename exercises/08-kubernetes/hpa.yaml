@@ -1,0 +1,132 @@
+# Exercise: Horizontal Pod Autoscaler (HPA) based on CPU
+#
+# Prerequisites:
+#   - Metrics Server must be running in the cluster
+#     AKS: enabled by default
+#     Local (kind/minikube): kubectl apply -f https://github.com/kubernetes-sigs/metrics-server/releases/latest/download/components.yaml
+#
+# Apply:   kubectl apply -f hpa.yaml
+# Watch:   kubectl get hpa -n demo -w
+# Load:    kubectl run -it --rm load-generator --image=busybox --restart=Never -- \
+#            /bin/sh -c "while true; do wget -q -O- http://myapp.demo.svc.cluster.local/; done"
+
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: demo
+
+---
+# ── Deployment to scale ───────────────────────────────────────────────────────
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: myapp
+  namespace: demo
+spec:
+  # Note: do NOT set replicas here when using HPA — HPA owns the replica count.
+  # If you set replicas in the Deployment, every `terraform apply` or GitOps
+  # reconciliation will fight with the HPA.
+  selector:
+    matchLabels:
+      app: myapp
+  template:
+    metadata:
+      labels:
+        app: myapp
+    spec:
+      containers:
+        - name: app
+          image: nginx:1.25-alpine
+          ports:
+            - containerPort: 80
+          resources:
+            requests:
+              cpu: "100m"     # HPA uses this to calculate utilisation percentage
+              memory: "64Mi"
+            limits:
+              cpu: "200m"
+              memory: "128Mi"
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: myapp
+  namespace: demo
+spec:
+  selector:
+    app: myapp
+  ports:
+    - port: 80
+      targetPort: 80
+
+---
+# ── HPA v2 (stable since Kubernetes 1.23) ────────────────────────────────────
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: myapp
+  namespace: demo
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: myapp
+
+  minReplicas: 2    # never scale below 2 (resilience)
+  maxReplicas: 10   # never scale above 10
+
+  metrics:
+    # Scale based on CPU utilisation (as % of the pod's cpu request)
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 50    # scale up when average CPU > 50% of request
+
+    # Scale based on memory (less common — memory doesn't drop when load drops)
+    - type: Resource
+      resource:
+        name: memory
+        target:
+          type: AverageValue
+          averageValue: 100Mi
+
+  # Scaling behaviour — control how fast HPA scales up/down
+  behavior:
+    scaleUp:
+      stabilizationWindowSeconds: 30    # wait 30s before scaling up (avoids thrashing)
+      policies:
+        - type: Pods
+          value: 2                      # add at most 2 pods per scaling event
+          periodSeconds: 60
+    scaleDown:
+      stabilizationWindowSeconds: 300   # wait 5 min before scaling down (conservative)
+      policies:
+        - type: Percent
+          value: 10                     # remove at most 10% of pods per event
+          periodSeconds: 60
+
+---
+# ── Observing scaling events ──────────────────────────────────────────────────
+#
+# Watch HPA status (TARGETS shows current/desired utilisation):
+#   kubectl get hpa myapp -n demo -w
+#
+# See events:
+#   kubectl describe hpa myapp -n demo
+#
+# Generate load to trigger scale-up:
+#   kubectl run load -n demo --image=busybox --restart=Never -it --rm -- \
+#     sh -c "while true; do wget -q -O- http://myapp/; done"
+#
+# Watch pods being added:
+#   kubectl get pods -n demo -w
+#
+# Stop load and watch scale-down (takes ~5 min due to stabilizationWindowSeconds):
+#   kubectl delete pod load -n demo
+#
+# For KEDA (event-driven autoscaling on non-CPU metrics like queue depth):
+#   https://keda.sh/docs/latest/scalers/azure-service-bus/

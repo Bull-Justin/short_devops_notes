@@ -1,0 +1,140 @@
+# Exercise: Deploy, expose via Service, and perform a rolling update
+#
+# Apply:    kubectl apply -f deployment-and-service.yaml
+# Watch:    kubectl rollout status deployment/myapp
+# Update:   kubectl set image deployment/myapp app=nginx:1.27 (triggers rolling update)
+# Rollback: kubectl rollout undo deployment/myapp
+
+---
+# ── Namespace ─────────────────────────────────────────────────────────────────
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: demo
+
+---
+# ── Deployment ────────────────────────────────────────────────────────────────
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: myapp
+  namespace: demo
+  annotations:
+    # Annotation used by `kubectl rollout history` to describe each revision
+    kubernetes.io/change-cause: "Initial deployment — nginx 1.25"
+spec:
+  replicas: 3
+
+  selector:
+    matchLabels:
+      app: myapp
+
+  # Rolling update strategy — controls how Kubernetes replaces pods
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1          # allow 1 extra pod above desired count during update
+      maxUnavailable: 0    # never reduce below desired count (zero-downtime)
+
+  template:
+    metadata:
+      labels:
+        app: myapp
+        version: "1.25"
+    spec:
+      # Terminate gracefully — give the app time to drain connections
+      terminationGracePeriodSeconds: 30
+
+      containers:
+        - name: app
+          image: nginx:1.25-alpine
+          ports:
+            - containerPort: 80
+
+          # Resource requests (used by scheduler) and limits (enforced at runtime)
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "64Mi"
+            limits:
+              cpu: "200m"
+              memory: "128Mi"
+
+          # Readiness probe — pod receives traffic only when this passes
+          # Failing readiness removes the pod from Service endpoints (no traffic),
+          # but does NOT restart the container.
+          readinessProbe:
+            httpGet:
+              path: /
+              port: 80
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            failureThreshold: 3
+
+          # Liveness probe — restarts the container if this fails
+          # Use for detecting deadlocks; do NOT make it too sensitive.
+          livenessProbe:
+            httpGet:
+              path: /
+              port: 80
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            failureThreshold: 3
+
+          # Security hardening
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: false   # nginx writes to /var/cache and /var/run
+            runAsNonRoot: false             # nginx requires root to bind port 80; in prod, use port 8080 + non-root
+
+      # Spread pods across nodes and availability zones for resilience
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector:
+            matchLabels:
+              app: myapp
+
+---
+# ── Service (ClusterIP — internal only) ──────────────────────────────────────
+apiVersion: v1
+kind: Service
+metadata:
+  name: myapp
+  namespace: demo
+spec:
+  selector:
+    app: myapp       # routes to any pod with label app=myapp
+  ports:
+    - protocol: TCP
+      port: 80       # port the Service listens on
+      targetPort: 80 # port on the pod to forward to
+  type: ClusterIP
+
+---
+# Commands to perform a rolling update and observe it:
+#
+#   # Watch pods being replaced (in a separate terminal)
+#   kubectl get pods -n demo -w
+#
+#   # Trigger rolling update by changing the image
+#   kubectl set image deployment/myapp app=nginx:1.27-alpine -n demo \
+#     --record  # deprecated but still works; use annotation instead
+#
+#   # Annotate the new revision with a change cause
+#   kubectl annotate deployment myapp -n demo \
+#     kubernetes.io/change-cause="Update to nginx 1.27"
+#
+#   # Watch rollout progress
+#   kubectl rollout status deployment/myapp -n demo
+#
+#   # View history
+#   kubectl rollout history deployment/myapp -n demo
+#
+#   # Rollback to previous version
+#   kubectl rollout undo deployment/myapp -n demo
+#
+#   # Verify from inside the cluster
+#   kubectl run -it --rm debug --image=curlimages/curl --restart=Never -n demo -- \
+#     curl -s http://myapp/
