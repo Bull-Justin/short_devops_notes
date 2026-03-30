@@ -28,7 +28,15 @@
 22. [Azure Application Gateway](#22-azure-application-gateway)
 23. [Azure Messaging & Event-Driven Services](#23-azure-messaging--event-driven-services)
 24. [Datadog](#24-datadog)
-26. [Tools Cheat Sheet](#tools-cheat-sheet)
+25. [GitOps (Argo CD / Flux)](#25-gitops-argo-cd--flux)
+26. [Helm](#26-helm)
+27. [Linux Performance Troubleshooting](#27-linux-performance-troubleshooting)
+28. [Disaster Recovery & Business Continuity](#28-disaster-recovery--business-continuity)
+29. [Service Mesh & Advanced Kubernetes Networking](#29-service-mesh--advanced-kubernetes-networking)
+30. [Database DevOps & State Management](#30-database-devops--state-management)
+31. [Azure API Management (APIM)](#31-azure-api-management-apim)
+32. [Study Schedule](#study-schedule)
+33. [Tools Cheat Sheet](#tools-cheat-sheet)
 
 ---
 
@@ -3173,6 +3181,1031 @@ Common use in CI/CD: run synthetic tests as a post-deployment gate. If the produ
 
 ---
 
+## 25. GitOps (Argo CD / Flux)
+
+### Overview
+
+GitOps is a deployment model where Git is the single source of truth for both application code and infrastructure state. A GitOps operator running in the cluster continuously reconciles actual cluster state against the desired state declared in Git.
+
+```
+Developer pushes to Git
+        |
+  [CI pipeline]  -- builds image, updates manifest in Git
+        |
+  [GitOps operator]  -- detects Git change, applies to cluster
+        |
+  [Kubernetes cluster]  -- actual state converges to desired state
+```
+
+**Key properties:**
+- Deployments happen by merging a PR, not running `kubectl apply`
+- The cluster state is always reproducible from Git
+- Drift is automatically detected and corrected
+- Rollback = revert a commit
+
+### Argo CD
+
+| Concept | Description |
+|---|---|
+| **Application** | Maps a Git source (repo + path) to a cluster destination (namespace) |
+| **Project** | Groups applications, enforces RBAC and source/destination restrictions |
+| **Sync** | The act of applying Git state to the cluster |
+| **Health** | Whether deployed resources are actually healthy (not just applied) |
+| **Drift** | Difference between Git state and live cluster state |
+
+```yaml
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: orders-api
+  namespace: argocd
+spec:
+  project: production
+  source:
+    repoURL: https://github.com/myorg/k8s-manifests
+    targetRevision: main
+    path: apps/orders-api/overlays/prod
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: orders
+  syncPolicy:
+    automated:
+      prune: true       # delete resources removed from Git
+      selfHeal: true    # revert manual kubectl changes
+    retry:
+      limit: 3
+      backoff:
+        duration: 5s
+        factor: 2
+        maxDuration: 3m
+```
+
+### ApplicationSet - Multi-cluster / Multi-env deployments
+
+```yaml
+apiVersion: argoproj.io/v1alpha1
+kind: ApplicationSet
+metadata:
+  name: orders-api
+  namespace: argocd
+spec:
+  generators:
+    - list:
+        elements:
+          - cluster: aks-prod-eastus
+            url: https://aks-prod-eastus.example.com
+            env: prod
+          - cluster: aks-staging-eastus
+            url: https://aks-staging-eastus.example.com
+            env: staging
+  template:
+    metadata:
+      name: "orders-api-{{env}}"
+    spec:
+      project: default
+      source:
+        repoURL: https://github.com/myorg/k8s-manifests
+        targetRevision: main
+        path: "apps/orders-api/overlays/{{env}}"
+      destination:
+        server: "{{url}}"
+        namespace: orders
+      syncPolicy:
+        automated:
+          prune: true
+          selfHeal: true
+```
+
+### Sync Waves - Ordering within an application
+
+```yaml
+# Database migration job runs before the application deployment
+metadata:
+  annotations:
+    argocd.argoproj.io/sync-wave: "-1"   # negative = earlier wave
+```
+
+### Flux
+
+Flux v2 is a CNCF GitOps toolkit composed of independent controllers. More modular than Argo CD.
+
+| Controller | Purpose |
+|---|---|
+| **source-controller** | Watches Git repos, Helm repos, OCI registries for changes |
+| **kustomize-controller** | Applies Kustomize manifests from source |
+| **helm-controller** | Manages Helm releases declaratively |
+| **image-automation-controller** | Updates image tags in Git when new images are pushed |
+
+### Secrets in GitOps
+
+You cannot store plaintext secrets in Git. Two main patterns:
+
+**Sealed Secrets**: Encrypt with a cluster-specific public key. Only the cluster controller can decrypt.
+```bash
+kubectl create secret generic db-password \
+  --from-literal=password=supersecret \
+  --dry-run=client -o yaml | \
+  kubeseal --controller-name=sealed-secrets --format yaml > db-password-sealed.yaml
+```
+
+**External Secrets Operator (ESO)**: Pull from Azure Key Vault at runtime - nothing sensitive in Git.
+```yaml
+apiVersion: external-secrets.io/v1beta1
+kind: ExternalSecret
+metadata:
+  name: db-password
+  namespace: orders
+spec:
+  refreshInterval: 1h
+  secretStoreRef:
+    name: azure-keyvault
+    kind: ClusterSecretStore
+  target:
+    name: db-password
+  data:
+    - secretKey: password
+      remoteRef:
+        key: orders-db-password
+```
+
+### Argo CD vs. Flux
+
+| | Argo CD | Flux |
+|---|---|---|
+| UI | Rich built-in UI | No built-in UI (use Weave GitOps) |
+| Architecture | Single monolithic controller | Modular toolkit of controllers |
+| ApplicationSets | Yes (built-in) | Requires separate tooling |
+| Image automation | Separate (Argo CD Image Updater) | Built-in image-automation-controller |
+| Best for | Teams wanting full GitOps platform with UI | Teams wanting composable, lightweight primitives |
+
+### Common Interview Questions
+
+<details>
+<summary>What is the difference between GitOps and traditional CI/CD push-based deployments?</summary>
+
+**Push-based (traditional CI/CD):**
+- The CI pipeline has credentials to the cluster and runs `kubectl apply` or `helm upgrade` directly
+- The cluster state is only updated when the pipeline runs
+- If someone runs `kubectl apply` manually, there is no correction mechanism
+- Credentials for every target environment must be stored in the CI system
+
+**Pull-based (GitOps):**
+- An operator running *inside* the cluster watches Git and applies changes
+- The cluster credentials never leave the cluster
+- Drift is continuously detected and corrected (self-healing)
+- Rollback is a git revert - you get full audit trail from Git history
+- The pipeline only writes to Git; it never touches the cluster directly
+
+The key security benefit: blast radius of a compromised CI system is limited to Git access, not direct cluster access.
+</details>
+
+<details>
+<summary>How do you handle secrets in a GitOps workflow where everything is committed to Git?</summary>
+
+You never commit plaintext secrets. Two main approaches:
+
+**Sealed Secrets**: Encrypt secrets with the cluster's public key before committing. Only the cluster's Sealed Secrets controller can decrypt them. Downside: if the controller's private key is lost, all sealed secrets must be re-created.
+
+**External Secrets Operator (ESO)**: Store secrets in an external vault (Azure Key Vault, AWS Secrets Manager, HashiCorp Vault) and commit only an ExternalSecret manifest that describes *which* secret to pull and *where* to put it. The ESO controller fetches and syncs the actual secret at runtime. Nothing sensitive is in Git at all.
+
+For most production environments: use ESO with Azure Key Vault + Workload Identity so the pod authenticates to Key Vault without any stored credentials.
+</details>
+
+<details>
+<summary>What is an ApplicationSet in Argo CD and when would you use it?</summary>
+
+An ApplicationSet is a template that generates multiple Argo CD Applications from a single definition. Instead of creating one Application manifest per environment per cluster, you define generators that produce the variations.
+
+**Common generators:** List (explicit environments), Cluster (every registered cluster), Git (every directory = an app), Matrix (every app x every cluster).
+
+Without ApplicationSets, managing 10 apps x 5 clusters = 50 Application manifests to maintain. With ApplicationSets, that's 1 ApplicationSet manifest. Use it any time you deploy the same application to multiple environments or clusters.
+</details>
+
+---
+
+## 26. Helm
+
+### Overview
+
+Helm is the package manager for Kubernetes. A **chart** is a collection of YAML templates that describe a set of Kubernetes resources. Helm renders the templates with user-supplied values and applies them to a cluster.
+
+```
+Chart (templates + values) + Values (overrides) = Rendered Manifests -> kubectl apply
+```
+
+### Chart Structure
+
+```
+mychart/
+  Chart.yaml          # chart metadata (name, version, appVersion)
+  values.yaml         # default values
+  charts/             # chart dependencies (sub-charts)
+  templates/
+    deployment.yaml
+    service.yaml
+    _helpers.tpl      # named templates / partials
+    NOTES.txt         # printed to user after install
+```
+
+### Chart.yaml
+
+```yaml
+apiVersion: v2
+name: orders-api
+version: 1.4.0          # chart version - bump when chart changes
+appVersion: "2.1.0"     # version of the application being packaged
+dependencies:
+  - name: redis
+    version: "18.x.x"
+    repository: https://charts.bitnami.com/bitnami
+    condition: redis.enabled
+```
+
+### Templates (Go templating)
+
+```yaml
+spec:
+  replicas: {{ .Values.replicaCount }}
+  template:
+    spec:
+      containers:
+        - name: {{ .Chart.Name }}
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          {{- if .Values.config.secretName }}
+          envFrom:
+            - secretRef:
+                name: {{ .Values.config.secretName }}
+          {{- end }}
+```
+
+### CLI Reference
+
+```bash
+helm repo add bitnami https://charts.bitnami.com/bitnami && helm repo update
+
+# Upgrade (install if not exists) - use this in CI/CD, not helm install
+helm upgrade --install orders-api ./orders-api \
+  --namespace orders --create-namespace \
+  --values values-prod.yaml \
+  --set image.tag=v2.1.3 \
+  --atomic \        # roll back automatically if upgrade fails
+  --timeout 5m \
+  --wait
+
+helm list -n orders
+helm history orders-api -n orders
+helm rollback orders-api 1 -n orders
+
+# Dry run - see rendered templates without applying
+helm template orders-api ./orders-api --values values-prod.yaml
+
+# Diff before upgrading (requires helm-diff plugin)
+helm diff upgrade orders-api ./orders-api --values values-prod.yaml
+```
+
+### Values Override Hierarchy
+
+```
+1. values.yaml (chart defaults)
+2. -f / --values file(s)       - higher priority
+3. --set flags                 - highest priority
+
+# Pattern: per-environment files + per-deploy --set
+helm upgrade --install orders-api ./orders-api \
+  -f values-prod.yaml \
+  --set image.tag=$GIT_SHA
+```
+
+### Secrets in Helm
+
+```bash
+# Preferred: don't pass secrets through Helm at all
+# Pre-create secrets via External Secrets Operator, then reference by name:
+helm upgrade --install orders-api ./orders-api \
+  --set config.secretName=orders-api-secrets
+```
+
+### Common Interview Questions
+
+<details>
+<summary>What is the difference between helm install and helm upgrade --install?</summary>
+
+`helm install` fails if the release already exists. `helm upgrade --install` is idempotent - it installs if the release doesn't exist, upgrades if it does. In CI/CD pipelines, always use `helm upgrade --install` so the same command works on first deploy and subsequent updates.
+
+`--atomic` is another important flag: if the upgrade fails (pods don't become ready within the timeout), Helm automatically rolls back to the previous revision. Without `--atomic`, a failed upgrade leaves the release in a broken state that must be manually rolled back.
+</details>
+
+<details>
+<summary>How does Helm track release state and what is a Helm release?</summary>
+
+A Helm release is a named instance of a chart deployed to a cluster. Helm stores release metadata (chart version, values used, rendered manifests, revision history) as Kubernetes Secrets in the release's namespace. Each `helm upgrade` creates a new revision secret.
+
+`helm history` shows all revisions. `helm rollback` re-applies manifests from a previous revision's secret. Release state is stored in the cluster, not on the local machine - any CI runner with cluster access can manage the release.
+
+In Helm v3 (current), there are no Tiller server-side components. This eliminated the Helm v2 security concern where Tiller had cluster-admin privileges.
+</details>
+
+<details>
+<summary>What is the difference between chart version and appVersion?</summary>
+
+- **version** (chart version): The version of the Helm chart itself - templates, default values, chart configuration. Increment when you change the chart's structure or defaults.
+- **appVersion**: The version of the application being packaged. Informational only - Helm doesn't use it for any logic. By convention, `image.tag` defaults to `appVersion` when not overridden.
+
+You can bump the chart version (fix a template bug) without changing the appVersion (application code unchanged). Or bump appVersion when releasing a new application version while keeping the same chart structure.
+</details>
+
+---
+
+## 27. Linux Performance Troubleshooting
+
+### The USE Method
+
+For every resource, ask:
+- **Utilization** - how busy is the resource? (%)
+- **Saturation** - is work queued waiting for the resource?
+- **Errors** - is the resource producing errors?
+
+Work through four resource dimensions: **CPU, Memory, Disk I/O, Network**.
+
+### CPU
+
+```bash
+top / htop                             # interactive overview
+ps aux --sort=-%cpu | head -20         # one-shot snapshot
+uptime                                 # load averages vs. CPU count
+
+# Interpreting top:
+# us=user  sy=kernel  wa=I/O wait  st=stolen by hypervisor
+# High wa (>10%) = disk bottleneck   High st = noisy neighbor on cloud VM
+
+perf top                               # live function-level CPU usage
+strace -p <PID> -c                     # which syscalls consume time
+vmstat 1                               # cs column = context switches/sec
+```
+
+### Memory
+
+```bash
+free -h                                # "available" = actually usable (includes reclaimable cache)
+vmstat 1                               # si/so = swap in/out (non-zero = memory pressure)
+dmesg | grep -i oom                    # OOM killer log
+pmap -x <PID>                          # memory map for a process
+
+# Key concepts:
+# RSS = physical RAM in use   VSZ = virtual address space
+# OOM killer kills highest oom_score process; containers appear as exit code 137
+```
+
+### Disk I/O
+
+```bash
+iostat -x 1        # %util >80% = saturation; await >10ms = slow disk
+iotop -o           # which process is causing I/O
+df -h && df -i     # space and inode usage (full inodes = can't create files)
+```
+
+### Network
+
+```bash
+ss -tnp                                # active TCP connections with process
+netstat -s | grep -i retransmit        # TCP retransmits = congestion or loss
+mtr <target>                           # per-hop packet loss (ping + traceroute)
+
+# Connection state analysis:
+ss -tn | awk '{print $1}' | sort | uniq -c
+# Many TIME_WAIT = connection churn (use keepalives/connection pooling)
+# Many CLOSE_WAIT = app not closing connections properly
+```
+
+### sysctl - Kernel Tuning
+
+```bash
+sysctl -w vm.swappiness=10                        # prefer RAM over swap
+sysctl -w net.core.somaxconn=65535                # larger listen backlog
+sysctl -w net.ipv4.ip_local_port_range="1024 65535"
+echo "vm.swappiness = 10" >> /etc/sysctl.conf && sysctl -p   # persist
+```
+
+### Container Performance
+
+```bash
+kubectl top pods -n myns && kubectl top nodes
+kubectl describe pod <pod> | grep -A5 "Last State"    # OOMKilled: true
+kubectl exec -it <pod> -- cat /sys/fs/cgroup/cpu/cpu.stat
+# nr_throttled > 0 = container hitting CPU limit
+```
+
+**JVM in containers**: Java reads host memory by default. Set `-XX:MaxRAMPercentage=75.0` so the JVM respects cgroup limits.
+
+### Common Interview Questions
+
+<details>
+<summary>A server's load average is high but CPU utilization is low. What do you check?</summary>
+
+Load average counts processes in **both** runnable (CPU) and **uninterruptible sleep** (I/O wait) states. High load with low CPU almost always means I/O bottleneck.
+
+Steps:
+1. `vmstat 1` - check the `wa` (I/O wait) column
+2. `iostat -x 1` - check `%util` and `await` on each block device. High await (>20ms) = slow disk
+3. `iotop -o` - find which process is causing the I/O
+4. On cloud VMs: check if hitting disk IOPS limits (Azure Standard SSD caps ~500 IOPS). Solution: upgrade to Premium SSD.
+</details>
+
+<details>
+<summary>A pod is being OOMKilled repeatedly. How do you diagnose and fix it?</summary>
+
+```bash
+kubectl describe pod <pod>          # Last State: OOMKilled
+kubectl top pod <pod> --containers  # current memory usage
+kubectl logs <pod> --previous       # logs from before the kill
+```
+
+**Root causes:**
+1. **Limit too low**: Raise `resources.limits.memory` - but confirm usage is legitimate first.
+2. **Memory leak**: Usage grows continuously. Profile and fix the leak. Short-term: liveness probe that restarts when memory threshold exceeded.
+3. **No request set**: Pod scheduled on already-constrained node. Set `resources.requests.memory` to match expected steady-state.
+4. **JVM heap**: Java ignores cgroup limits without `-XX:MaxRAMPercentage=75.0`. A 512Mi container with default JVM allocates heap based on node's 16GB.
+</details>
+
+<details>
+<summary>How do you find what is consuming all available file descriptors on a Linux host?</summary>
+
+```bash
+cat /proc/sys/fs/file-nr    # open, unused, max
+
+# Per-process fd count
+for pid in /proc/[0-9]*; do
+    echo "$(ls $pid/fd 2>/dev/null | wc -l) $pid"
+done | sort -rn | head -20
+
+lsof -p <PID>    # what a specific process has open
+```
+
+**Common causes:** Connection pools not releasing, app opening files/sockets without closing, zombie processes holding descriptors.
+
+**Fix:** `ulimit -n 65536`, or `LimitNOFILE=65536` in the systemd unit, `sysctl -w fs.file-max=2097152` for system-wide. Then fix the underlying leak.
+</details>
+
+---
+
+## 28. Disaster Recovery & Business Continuity
+
+### RTO and RPO
+
+| Metric | Definition | Example |
+|---|---|---|
+| **RTO** (Recovery Time Objective) | Maximum acceptable downtime | "Back online within 4 hours" |
+| **RPO** (Recovery Point Objective) | Maximum acceptable data loss | "Lose at most 1 hour of transactions" |
+| **RTA** (Recovery Time Actual) | How long recovery actually took | Measured during DR test |
+
+```
+RPO 0        = synchronous replication (adds latency, expensive)
+RPO minutes  = async replication (Cosmos DB, Azure SQL geo-replication)
+RTO minutes  = active-active multi-region (both regions serve traffic)
+RTO hours    = active-passive with automated failover
+RTO days     = backup restore (only for non-critical systems)
+```
+
+### DR Tiers
+
+| Tier | Strategy | RTO | RPO | Cost |
+|---|---|---|---|---|
+| **Active-Active** | Traffic from 2+ regions simultaneously | Seconds | Near-zero | Highest |
+| **Active-Passive (Warm)** | Standby running but not serving | Minutes | Minutes | High |
+| **Active-Passive (Cold)** | Standby provisioned but off | Hours | Hours | Medium |
+| **Backup & Restore** | Restore from backup on new infra | Hours-Days | Hours-Days | Lowest |
+
+### Azure DR Services
+
+**Azure Site Recovery (ASR)**: Replicates VMs to a secondary region. Supports test failover into an isolated VNet (validate DR without affecting production).
+
+**Azure Backup**:
+```bash
+az backup vault create --resource-group rg-backup --name mybackupvault --location eastus
+az backup protection enable-for-vm --resource-group rg-prod \
+  --vault-name mybackupvault --vm myvm --policy-name DefaultPolicy
+```
+
+### Database DR
+
+```hcl
+# Auto-Failover Group - automatic DNS failover, no connection string change needed
+resource "azurerm_sql_failover_group" "orders" {
+  name      = "orders-failover-group"
+  server_name = azurerm_sql_server.primary.name
+
+  partner_servers { id = azurerm_sql_server.secondary.id }
+
+  read_write_endpoint_failover_policy {
+    mode          = "Automatic"
+    grace_minutes = 60
+  }
+}
+```
+
+Applications connect to `<failover-group>.database.windows.net` - always points to the current primary.
+
+**Cosmos DB**: Set `multiple_write_locations_enabled = true` for active-active with near-zero RPO.
+
+### Kubernetes DR (Velero)
+
+```bash
+# Daily backup schedule
+velero schedule create daily-backup \
+  --schedule="0 1 * * *" \
+  --include-namespaces orders,payments \
+  --ttl 720h
+
+# Restore into a different cluster
+velero restore create --from-backup prod-backup
+```
+
+### Chaos Engineering
+
+Test your DR plan before a real disaster does.
+
+```
+Principles:
+1. Define steady-state (normal behavior metrics)
+2. Hypothesize the system maintains steady-state during the experiment
+3. Introduce failure (kill a node, slow network, corrupt dependency)
+4. Compare actual vs. steady-state - fix any gaps
+```
+
+**Game days**: Scheduled exercises where the team practices the DR runbook under realistic conditions. Measures actual RTA vs. target RTO.
+
+### Common Interview Questions
+
+<details>
+<summary>What is the difference between RTO and RPO and how do you design toward them?</summary>
+
+**RPO (Recovery Point Objective)** is maximum data loss acceptable - measured in time. It determines your replication/backup frequency.
+
+**RTO (Recovery Time Objective)** is maximum acceptable downtime. It determines your failover infrastructure investment.
+
+**Design choices:**
+- RPO near-zero: synchronous replication (both regions acknowledge before client response). Adds latency. Use for financial transactions.
+- RPO minutes: async replication (Cosmos DB, Azure SQL geo-replication). Low overhead.
+- RTO near-zero: active-active - both regions serve traffic, routing switches instantly (Azure Front Door).
+- RTO hours: active-passive with pre-provisioned standby.
+- RTO days: backup restore - only acceptable for non-critical systems.
+
+Cost scales with ambition: active-active with near-zero RPO/RTO can cost 2-3x a single-region deployment. Always get business sign-off on the cost.
+</details>
+
+<details>
+<summary>How do you test a DR plan without affecting production?</summary>
+
+**Methods (ascending value):**
+
+1. **Tabletop exercise**: Walk through the runbook verbally. Identify gaps in documentation and ownership. Low risk, limited value.
+
+2. **Test failover (ASR)**: Azure Site Recovery supports test failover into an isolated VNet. Primary continues serving traffic.
+
+3. **Velero restore test**: Restore a namespace backup into a separate test cluster. Validate the application starts with restored data.
+
+4. **Chaos Engineering game day**: Deliberately kill a component in production during low-traffic hours. Highest value - measures whether your runbook actually works.
+
+**Key principle**: Measure RTA (Recovery Time Actual) during every test. If RTA > RTO, you have a gap to fix. An untested DR plan is not a DR plan.
+</details>
+
+---
+
+## 29. Service Mesh & Advanced Kubernetes Networking
+
+### Overview
+
+A service mesh moves network concerns (mTLS, retries, circuit breaking, observability) out of application code into a dedicated infrastructure layer. Every service gets a sidecar proxy (Envoy) injected - all inter-service traffic flows through these proxies.
+
+```
+Without mesh: Service A --HTTP--> Service B
+
+With mesh:    Service A --> [Envoy sidecar] --mTLS--> [Envoy sidecar] --> Service B
+                                   |                         |
+                             [Istiod/Control Plane]
+```
+
+### Why a Service Mesh
+
+| Problem | Mesh Solution |
+|---|---|
+| Every service reinvents retry/timeout logic | Configure once in mesh, apply everywhere |
+| TLS between services requires cert management per app | mTLS automatic, zero app changes |
+| No visibility into inter-service traffic | Automatic traces, metrics per service-to-service call |
+| Hard to enforce which services can talk to which | Authorization policies in the mesh |
+| Traffic splitting for canary requires app logic | Mesh weight-based routing |
+
+### Istio - Traffic Management
+
+```yaml
+# VirtualService - canary: 10% to v2, 90% to v1
+apiVersion: networking.istio.io/v1beta1
+kind: VirtualService
+metadata:
+  name: orders-api
+spec:
+  hosts: [orders-api]
+  http:
+    - route:
+        - destination:
+            host: orders-api
+            subset: v1
+          weight: 90
+        - destination:
+            host: orders-api
+            subset: v2
+          weight: 10
+      timeout: 5s
+      retries:
+        attempts: 3
+        perTryTimeout: 2s
+        retryOn: 5xx,reset,connect-failure
+```
+
+```yaml
+# DestinationRule - circuit breaker
+apiVersion: networking.istio.io/v1beta1
+kind: DestinationRule
+metadata:
+  name: orders-api
+spec:
+  host: orders-api
+  trafficPolicy:
+    outlierDetection:
+      consecutive5xxErrors: 5
+      interval: 30s
+      baseEjectionTime: 30s
+      maxEjectionPercent: 50
+```
+
+### mTLS
+
+```yaml
+# Enforce strict mTLS mesh-wide
+apiVersion: security.istio.io/v1beta1
+kind: PeerAuthentication
+metadata:
+  name: default
+  namespace: istio-system
+spec:
+  mtls:
+    mode: STRICT
+```
+
+### Authorization Policy - Zero Trust
+
+```yaml
+# Only payments-api can call orders-api
+apiVersion: security.istio.io/v1beta1
+kind: AuthorizationPolicy
+metadata:
+  name: orders-api-authz
+  namespace: orders
+spec:
+  selector:
+    matchLabels:
+      app: orders-api
+  action: ALLOW
+  rules:
+    - from:
+        - source:
+            principals:
+              - "cluster.local/ns/payments/sa/payments-api"
+      to:
+        - operation:
+            methods: ["GET", "POST"]
+```
+
+### When to Use a Service Mesh
+
+**Use when:** Many microservices, need consistent mTLS/retries/timeouts, compliance requires in-cluster encryption, need per-service-to-service observability.
+
+**Don't use when:** 3-5 services (overhead not worth it), team is still learning Kubernetes basics, tight resource budget (sidecars add ~50MB RAM per pod).
+
+### Common Interview Questions
+
+<details>
+<summary>What is mTLS and how does a service mesh implement it?</summary>
+
+**mTLS (mutual TLS)**: Both client and server present certificates. In standard TLS, only the server presents a certificate. In mTLS, both sides prove their identity.
+
+**How Istio implements it:**
+1. Istiod acts as a CA - issues a certificate to every pod's sidecar based on its Kubernetes service account (SPIFFE identity: `spiffe://cluster.local/ns/orders/sa/orders-api`)
+2. Certificates rotate automatically (default 24 hours)
+3. When Service A calls Service B, both sidecars perform mTLS - applications send plaintext to their local sidecar; the sidecar handles encryption
+
+**Why it matters**: Without mTLS, any compromised pod can send traffic to any other pod. With mTLS + AuthorizationPolicy, a compromised pod can't call other services without a valid certificate for an authorized service account.
+</details>
+
+<details>
+<summary>What is circuit breaking and how is it configured in Istio?</summary>
+
+Circuit breaking stops sending requests to a failing backend, giving it time to recover.
+
+**States:** Closed (normal) -> Open (failing fast, no wait for timeout) -> Half-open (probe to check recovery)
+
+```yaml
+outlierDetection:
+  consecutive5xxErrors: 5    # open circuit after 5 consecutive 5xx
+  interval: 30s
+  baseEjectionTime: 30s
+  maxEjectionPercent: 50     # don't eject more than 50% of backends
+```
+
+**Why it matters**: Without circuit breaking, a slow downstream cascades - the caller's thread pool exhausts, its callers pile up, and so on. Circuit breaking limits the blast radius of a dependency failure.
+</details>
+
+---
+
+## 30. Database DevOps & State Management
+
+### Schema Migrations
+
+Treat database changes like code changes - versioned, reviewed, applied via CI/CD.
+
+```
+migrations/
+  V1__create_orders_table.sql
+  V2__add_customer_id_index.sql
+  V3__add_status_column.sql
+```
+
+```bash
+# Flyway - run pending migrations
+flyway -url=jdbc:postgresql://localhost:5432/orders \
+       -user=orders_user -password=$DB_PASSWORD migrate
+
+flyway info      # check which migrations have been applied
+flyway validate  # detect if applied migrations were modified
+```
+
+```yaml
+# In CI/CD - run migrations before deploying the app
+- name: Run database migrations
+  run: |
+    flyway -url="${{ secrets.DATABASE_URL }}" \
+           -user="${{ secrets.DB_USER }}" \
+           -password="${{ secrets.DB_PASSWORD }}" \
+           -locations=filesystem:./migrations migrate
+```
+
+### Zero-Downtime Migration Patterns
+
+Schema changes must be backward compatible - old and new app versions run simultaneously during a rolling deployment.
+
+**Expand-Contract Pattern:**
+
+```
+Phase 1 - Expand: ALTER TABLE orders ADD COLUMN customer_ref VARCHAR(50);
+          (nullable, old app ignores it)
+
+Phase 2 - Migrate: UPDATE orders SET customer_ref = customer_id::text WHERE customer_ref IS NULL;
+          (new app writes to both columns)
+
+Phase 3 - Contract: ALTER TABLE orders DROP COLUMN customer_id;
+          (only after all old app instances gone)
+```
+
+### Safe vs. Unsafe Operations
+
+| Operation | Safe for zero-downtime | Notes |
+|---|---|---|
+| Add nullable column | Yes | Old code ignores it |
+| Add index | Yes (CONCURRENTLY) | `CREATE INDEX CONCURRENTLY` - no lock |
+| Add NOT NULL constraint | No | Locks table, fails if nulls exist |
+| Rename column | No | Old app uses old name |
+| Change column type | No | Table rewrite + lock |
+
+### Connection Pooling
+
+```python
+# SQLAlchemy
+engine = create_engine(
+    "postgresql+psycopg2://user:pass@db:5432/orders",
+    pool_size=10,
+    max_overflow=20,
+    pool_recycle=1800,
+    pool_pre_ping=True,    # verify connection health before use
+)
+```
+
+**PgBouncer**: Dedicated pooler between app and PostgreSQL. Transaction pooling mode: hundreds of app connections share ~25 real DB connections.
+
+```ini
+[pgbouncer]
+pool_mode = transaction
+max_client_conn = 1000
+default_pool_size = 25
+```
+
+### Persistent Volumes in Kubernetes
+
+```yaml
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: premium-ssd
+provisioner: disk.csi.azure.com
+parameters:
+  skuName: Premium_LRS
+reclaimPolicy: Retain
+allowVolumeExpansion: true
+```
+
+Use **StatefulSets** (not Deployments) for databases - they provide stable pod names, stable network identities, and ordered pod creation/deletion.
+
+### Common Interview Questions
+
+<details>
+<summary>How do you handle database migrations in a zero-downtime deployment?</summary>
+
+Zero-downtime deployments require that schema changes are backward compatible - the old application version must still work with the new schema while the rolling update is in progress.
+
+**The expand-contract pattern:**
+
+1. **Expand** (migration before new app): Add new columns as nullable. Create indexes with CONCURRENTLY. Never remove or rename yet. Old app ignores new columns.
+2. **Dual-write** (new app deployed): New app writes to both old and new structures. Background job backfills existing rows.
+3. **Contract** (cleanup migration after old app gone): Drop old columns/tables. Add NOT NULL constraints.
+
+**What NOT to do:** Rename a column in one step (old app breaks), add NOT NULL without a default (old app can't insert), drop a column while old app reads it, run migration and deployment atomically (if deploy fails after migration, rollback is hard).
+
+Always `EXPLAIN ANALYZE` on production-sized data - a 10-second migration on dev might lock a production table for 10 minutes.
+</details>
+
+<details>
+<summary>What is connection pooling and why does it matter for cloud applications?</summary>
+
+Every database connection costs: a backend process (~5-10MB RAM), authentication, TCP + TLS negotiation. At 100 req/s without pooling = 100 new connections/s. PostgreSQL defaults to 100 max connections total.
+
+Connection pooling maintains pre-opened connections. Requests borrow one, use it, return it. Pool size is far smaller than concurrent requests.
+
+**Cloud-specific issue**: AKS pods auto-scale. If each pod maintains 10 connections and you scale to 100 pods, you have 1,000 connections - hitting database limits. PgBouncer or Azure SQL's built-in pooling is essential at scale.
+
+**PgBouncer modes**: Session (one connection per client session - doesn't save much), Transaction (released after each transaction - best for most apps), Statement (released after each statement - breaks multi-statement transactions).
+</details>
+
+---
+
+## 31. Azure API Management (APIM)
+
+### Overview
+
+Azure API Management is a fully managed API gateway. It sits in front of your backend APIs and provides authentication, rate limiting, transformation, caching, developer portal, and observability - without changing backend code.
+
+```
+Client --> [APIM Gateway] --> Backend API
+              |
+         [Policies: auth, rate limit, transform, cache]
+         [Developer Portal]
+```
+
+### Core Concepts
+
+| Concept | Description |
+|---|---|
+| **API** | Represents a backend service with operations (endpoints) |
+| **Product** | Groups APIs with a subscription policy |
+| **Subscription** | A key that grants access to a Product |
+| **Policy** | XML rules applied at gateway, API, operation, or product scope |
+| **Named value** | Key-value store for secrets/config referenced in policies |
+
+### Terraform
+
+```hcl
+resource "azurerm_api_management" "main" {
+  name                = "apim-${var.app_name}-${var.environment}"
+  resource_group_name = azurerm_resource_group.main.name
+  location            = var.location
+  publisher_name      = "My Company"
+  publisher_email     = "api-team@company.com"
+  sku_name            = "Standard_1"
+  identity { type = "SystemAssigned" }
+}
+```
+
+### Policies
+
+Policies execute at four points: `inbound` (before backend), `backend` (forwarding), `outbound` (before client), `on-error`.
+
+```xml
+<!-- JWT validation -->
+<inbound>
+  <validate-jwt header-name="Authorization" failed-validation-httpcode="401">
+    <openid-config url="https://login.microsoftonline.com/{tenant}/v2.0/.well-known/openid-configuration" />
+    <required-claims>
+      <claim name="aud"><value>api://orders-api-client-id</value></claim>
+    </required-claims>
+  </validate-jwt>
+  <base />
+</inbound>
+```
+
+```xml
+<!-- Rate limiting -->
+<inbound>
+  <rate-limit calls="100" renewal-period="60" />
+  <rate-limit-by-key calls="50" renewal-period="60"
+                     counter-key="@(context.Request.IpAddress)" />
+  <quota calls="10000" renewal-period="2592000" />
+  <base />
+</inbound>
+```
+
+```xml
+<!-- Caching -->
+<inbound>
+  <cache-lookup vary-by-developer="false" vary-by-developer-groups="false">
+    <vary-by-query-parameter>status</vary-by-query-parameter>
+  </cache-lookup>
+  <base />
+</inbound>
+<outbound>
+  <cache-store duration="300" />
+  <base />
+</outbound>
+```
+
+### Named Values (Key Vault-backed secrets)
+
+```hcl
+resource "azurerm_api_management_named_value" "backend_api_key" {
+  name                = "backend-api-key"
+  api_management_name = azurerm_api_management.main.name
+  display_name        = "Backend API Key"
+  secret              = true
+  value_from_key_vault {
+    secret_id = azurerm_key_vault_secret.backend_api_key.id
+  }
+}
+```
+
+Reference in policy: `<value>{{backend-api-key}}</value>`
+
+### Monitoring (KQL)
+
+```kql
+// Error rate by API
+ApiManagementGatewayLogs
+| where TimeGenerated > ago(1h)
+| summarize Total = count(), Errors = countif(ResponseCode >= 400) by ApiId
+| extend ErrorRate = round(100.0 * Errors / Total, 2)
+| order by ErrorRate desc
+```
+
+### Common Interview Questions
+
+<details>
+<summary>What is the difference between an API Gateway and a load balancer?</summary>
+
+A **load balancer** distributes traffic across identical backend instances. It doesn't understand the API contract, authentication, or business logic.
+
+An **API Gateway** understands the API contract and adds:
+- **Authentication/authorization**: Validate JWT tokens, API keys, OAuth flows before reaching backends
+- **Rate limiting and quotas**: Per-client, per-product usage enforcement
+- **Request/response transformation**: Reshape payloads, add/remove headers
+- **API versioning**: Route v1 and v2 clients to different backends
+- **Developer experience**: Self-service portal, documentation, subscription management
+
+In Azure: **APIM** handles auth, throttling, routing logic. **Azure Load Balancer or AKS ingress** distributes load across backend instances behind it. Use both.
+</details>
+
+<details>
+<summary>How do you handle authentication in APIM?</summary>
+
+Three main patterns:
+
+1. **Subscription key** (simplest): Client sends `Ocp-Apim-Subscription-Key` header. Good for partner API access with per-client usage tracking. Not for end-user authentication.
+
+2. **JWT validation** (most common): Client authenticates with Entra ID, gets a JWT. APIM validates signature, expiry, audience, and claims via `validate-jwt` policy. No auth server round-trip per request - validation is cryptographic.
+
+3. **Client certificate (mTLS)**: Client presents a certificate; APIM validates against trusted CA. For machine-to-machine where both sides are controlled.
+
+For internal service-to-service: use managed identity. The calling service gets a token via `DefaultAzureCredential` and sends it as a Bearer token to APIM.
+</details>
+
+---
+
+## Study Schedule
+
+| Week | Topics |
+|------|--------|
+| 1 | Linux (#2), Linux Performance (#27), Networking Fundamentals (#3) |
+| 2 | Azure Networking (#4), Azure Core Services (#5) |
+| 3 | Terraform (#6), Containers & Docker (#7) |
+| 4 | Kubernetes (#8), Helm (#26), CI/CD (#9) |
+| 5 | GitOps (#25), Service Mesh (#29), Git (#10) |
+| 6 | Certificates (#11), Secrets Management (#12), Security/DevSecOps (#14) |
+| 7 | Monitoring/Observability (#13), Datadog (#24), SRE (#16) |
+| 8 | Azure Function Apps (#20), Logic Apps (#21), Application Gateway (#22) |
+| 9 | Messaging Services (#23), API Management (#31), Database DevOps (#30) |
+| 10 | Disaster Recovery (#28), Incident Management (#17), Cost Optimization (#18) |
+| 11 | Python Scripting (#15), Behavioral (#19), Core DevOps Principles (#1) |
+| 12 | Mock interviews, review weak areas, hands-on labs |
+
+---
+
 ## Tools Cheat Sheet
 
 | Category      | Tools / Services                                          |
@@ -3190,3 +4223,9 @@ Common use in CI/CD: run synthetic tests as a post-deployment gate. If the produ
 | Networking    | Azure Firewall, NSG, Application Gateway, Front Door      |
 | Messaging     | Service Bus, Event Grid, Event Hubs                       |
 | Serverless    | Azure Functions, Logic Apps                               |
+| API Gateway   | Azure API Management (APIM)                               |
+| GitOps        | Argo CD, Flux, Sealed Secrets, External Secrets Operator  |
+| Helm          | Helm, helm-diff, helm-secrets, Artifact Hub               |
+| Service Mesh  | Istio, Linkerd, Envoy                                     |
+| DB Migrations | Flyway, Liquibase, PgBouncer                              |
+| DR / Backup   | Azure Site Recovery, Azure Backup, Velero, Chaos Studio   |
